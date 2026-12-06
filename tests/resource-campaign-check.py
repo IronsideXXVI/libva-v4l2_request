@@ -80,6 +80,11 @@ def main():
     assert module.checkpoint_violations(start, checkpoint(198721536, 3366912, 373248), limits)
     assert module.checkpoint_violations(start, checkpoint(198717440, 3366912, 436497), limits)
     assert module.checkpoint_violations(start, dict(checkpoint(198717440, 3366912, 373248), fd_count=5), limits)
+    # Nonzero --max-mapped-growth-kib (as in hardware campaigns) must not weaken
+    # the allocator explanation check for unexplained mapping growth.
+    nonzero_limits = dict(limits, mapped_bytes=4096 * 1024)
+    assert not module.checkpoint_violations(start, checkpoint(198717440, 3366912, 373248), nonzero_limits)
+    assert module.checkpoint_violations(start, checkpoint(198004736, 2650112, 370960), nonzero_limits)
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         interrupt_wrapper_check(root)
