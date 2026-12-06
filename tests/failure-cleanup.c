@@ -49,12 +49,26 @@ static VAConfigID cfg;
 /* Rebind cases: completions held back as if the hardware were still decoding.
  * With finish_on_poll, a driver wait for a CAPTURE buffer releases them and is
  * counted, so a case can tell a rebind (no wait) from a wait. */
-static bool hw_busy, finish_on_poll;
+static bool hw_busy, finish_on_poll, hw_step;
 static uint64_t hw_held;
 static unsigned int hw_slot, hw_waits;
+static unsigned int hw_order[64], hw_head, hw_tail;
 static void hw_finish(void)
 {
     fds[hw_slot].capture_ready |= hw_held; hw_held = 0;
+    hw_head = hw_tail = 0;
+}
+static void hw_finish_one(void)
+{
+    while (hw_head != hw_tail) {
+        unsigned int idx = hw_order[hw_head++ % 64];
+        uint64_t bit = UINT64_C(1) << idx;
+        if (hw_held & bit) {
+            hw_held &= ~bit;
+            fds[hw_slot].capture_ready |= bit;
+            return;
+        }
+    }
 }
 
 void *__real_malloc(size_t size);
@@ -343,7 +357,11 @@ int __wrap_ioctl(int fd, unsigned long request, ...)
         fds[v].output_ready |= 1u << fds[i].request_output;
         if (fds[i].outputs) {
             uint64_t done = UINT64_C(1) << fds[i].captures;
-            if (hw_busy) { hw_held |= done; hw_slot = v; }
+            if (hw_busy) {
+                assert(hw_tail - hw_head < 64);
+                hw_order[hw_tail++ % 64] = fds[i].captures;
+                hw_held |= done; hw_slot = v;
+            }
             else fds[v].capture_ready |= done;
         }
         fds[i].request_done = true; return 0;
@@ -395,7 +413,9 @@ int __wrap_poll(struct pollfd *p, nfds_t n, int timeout)
     if (poll_timeouts) { poll_timeouts--; return 0; }
     unsigned int i = fd_slot(p[0].fd);
     if (finish_on_poll && hw_held && fds[i].kind == VIDEO && (p[0].events & POLLIN)) {
-        hw_finish(); hw_waits++;
+        if (hw_step) hw_finish_one();
+        else hw_finish();
+        hw_waits++;
     }
     if (fds[i].kind == VIDEO && !fds[i].output_ready && !fds[i].capture_ready) return 0;
     p[0].revents = poll_events ? poll_events : p[0].events;
@@ -981,14 +1001,27 @@ static void rebind(const char *name)
         assert(ctx->nb_captures == pool + 2 && ctx->free_count == 2);
     } else if (!strcmp(name, "spare-first")) {
         /* V4L2R_REBIND=2, default V4L2R_REBIND_FIRST: two spares, then the
-         * spare that frees first is waited for instead of the bound buffer. */
+         * spare whose last use (decode or reference) completes first is waited
+         * for in submission order while newer frames stay queued. */
         assert(ctx->rebind_spare == 2 && ctx->rebind_first);
+        int second = s->capture_index;
         assert(picture(id, sid) == VA_STATUS_SUCCESS);
         assert(!hw_waits && ctx->nb_captures == pool + 2 && ctx->free_count == 2);
         int last = s->capture_index, first = free_entry(ctx, 0);
+        assert(first == busy && free_entry(ctx, 1) == second && last != busy && last != second);
+        /* The newest queued frame (last) still references the FIFO-oldest
+         * spare (busy), so second frees before both busy and last. Release
+         * completions one by one in submission order and verify second is
+         * chosen while last remains queued. */
+        ctx->captures[busy].last_ref_seq = ctx->submitted;
+        hw_step = true;
         assert(picture(id, sid) == VA_STATUS_SUCCESS);
-        assert(hw_waits == 1 && s->capture_index == first && first != last);
+        assert(s->capture_index == second);
+        assert(hw_waits == 2);
+        assert(ctx->queued_capture & (UINT64_C(1) << last));
+        assert(ctx->queued_capture & (UINT64_C(1) << second));
         assert(ctx->nb_captures == pool + 2 && ctx->free_count == 2);
+        hw_step = false;
     } else if (!strcmp(name, "off")) {
         assert(!ctx->rebind_spare);
     }
