@@ -62,6 +62,8 @@ struct v4l2r_enc {
 	/* Rate control and structure from the client's parameters. */
 	uint32_t bitrate, peak, qp, intra_period;
 	uint32_t fps_num, fps_den;
+	uint32_t cfg_intra_period, cfg_fps_num, cfg_fps_den;
+	bool fps_set;
 	bool rc_dirty;
 
 	void *cap_map[V4L2R_ENC_CAPTURE_BUFFERS];
@@ -310,6 +312,7 @@ static void misc_param(struct v4l2r_enc *enc, const VAEncMiscParameterBuffer *mi
 		den = fr->framerate >> 16;
 		enc->fps_num = num ? num : 30;
 		enc->fps_den = den ? den : 1;
+		enc->fps_set = true;
 		break;
 	}
 	default:
@@ -463,8 +466,40 @@ static VAStatus enc_configure(struct v4l2r_context *ctx,
 
 	if (enc->fd >= 0 && enc->width == in->width && enc->height == in->height &&
 	    enc->pitch == in->pitch && enc->pixelformat == in->pixelformat &&
-	    enc->crop_w == vis_w && enc->crop_h == vis_h)
-		return VA_STATUS_SUCCESS;
+	    enc->crop_w == vis_w && enc->crop_h == vis_h) {
+		bool need_reconf = false;
+
+		if (enc->fps_num != enc->cfg_fps_num ||
+		    enc->fps_den != enc->cfg_fps_den) {
+			parm.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+			parm.parm.output.timeperframe.numerator = enc->fps_den;
+			parm.parm.output.timeperframe.denominator = enc->fps_num;
+			if (ioctl(enc->fd, VIDIOC_S_PARM, &parm) < 0) {
+				if (errno == EBUSY)
+					need_reconf = true;
+				else
+					goto fail;
+			} else {
+				enc->cfg_fps_num = enc->fps_num;
+				enc->cfg_fps_den = enc->fps_den;
+			}
+		}
+		if (!need_reconf && enc->intra_period != enc->cfg_intra_period) {
+			if (enc->intra_period > INT32_MAX)
+				goto fail;
+			if (set_ctrl(enc->fd, V4L2_CID_MPEG_VIDEO_GOP_SIZE,
+				     (int32_t)enc->intra_period) < 0) {
+				if (errno == EBUSY)
+					need_reconf = true;
+				else
+					goto fail;
+			} else {
+				enc->cfg_intra_period = enc->intra_period;
+			}
+		}
+		if (!need_reconf)
+			return VA_STATUS_SUCCESS;
+	}
 
 	enc_teardown(enc);
 	enc->fd = open(drv->encoder.video_path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
@@ -489,7 +524,9 @@ static VAStatus enc_configure(struct v4l2r_context *ctx,
 	fmt.fmt.pix_mp.plane_fmt[0].bytesperline = in->pitch;
 	if (ioctl(enc->fd, VIDIOC_S_FMT, &fmt) < 0 ||
 	    fmt.fmt.pix_mp.pixelformat != in->pixelformat ||
-	    fmt.fmt.pix_mp.width != in->width || fmt.fmt.pix_mp.height != in->height)
+	    fmt.fmt.pix_mp.width != in->width || fmt.fmt.pix_mp.height != in->height ||
+	    fmt.fmt.pix_mp.num_planes != 1 ||
+	    fmt.fmt.pix_mp.plane_fmt[0].bytesperline != in->pitch)
 		goto fail;
 
 	/*
@@ -512,24 +549,39 @@ static VAStatus enc_configure(struct v4l2r_context *ctx,
 				   in->width, in->height, vis_w, vis_h);
 	}
 
+	memset(&parm, 0, sizeof(parm));
 	parm.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
 	parm.parm.output.timeperframe.numerator = enc->fps_den;
 	parm.parm.output.timeperframe.denominator = enc->fps_num;
-	ioctl(enc->fd, VIDIOC_S_PARM, &parm);
+	if (ioctl(enc->fd, VIDIOC_S_PARM, &parm) < 0 && enc->fps_set)
+		goto fail;
 
-	set_ctrl(enc->fd, V4L2_CID_MPEG_VIDEO_B_FRAMES, 0);
-	set_ctrl(enc->fd, V4L2_CID_MPEG_VIDEO_GOP_SIZE,
-		 enc->intra_period ? (int32_t)enc->intra_period : 0);
-	if (enc->coded == V4L2_PIX_FMT_H264)
-		set_ctrl(enc->fd, V4L2_CID_MPEG_VIDEO_H264_PROFILE,
-			 enc->profile == VAProfileH264ConstrainedBaseline ?
+	if (set_ctrl(enc->fd, V4L2_CID_MPEG_VIDEO_B_FRAMES, 0) < 0) {
+		struct v4l2_queryctrl qc = { .id = V4L2_CID_MPEG_VIDEO_B_FRAMES };
+
+		if (errno != EINVAL ||
+		    ioctl(enc->fd, VIDIOC_QUERYCTRL, &qc) == 0 ||
+		    (errno != EINVAL && errno != ENOTTY))
+			goto fail;
+	}
+	if (enc->intra_period > INT32_MAX)
+		goto fail;
+	if (set_ctrl(enc->fd, V4L2_CID_MPEG_VIDEO_GOP_SIZE,
+		     (int32_t)enc->intra_period) < 0 && enc->intra_period)
+		goto fail;
+	if (enc->coded == V4L2_PIX_FMT_H264) {
+		if (set_ctrl(enc->fd, V4L2_CID_MPEG_VIDEO_H264_PROFILE,
+			     enc->profile == VAProfileH264ConstrainedBaseline ?
 				V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_BASELINE :
-			 enc->profile == VAProfileH264High ?
+			     enc->profile == VAProfileH264High ?
 				V4L2_MPEG_VIDEO_H264_PROFILE_HIGH :
-				V4L2_MPEG_VIDEO_H264_PROFILE_MAIN);
-	else
-		set_ctrl(enc->fd, V4L2_CID_MPEG_VIDEO_HEVC_PROFILE,
-			 V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN);
+				V4L2_MPEG_VIDEO_H264_PROFILE_MAIN) < 0)
+			goto fail;
+	} else {
+		if (set_ctrl(enc->fd, V4L2_CID_MPEG_VIDEO_HEVC_PROFILE,
+			     V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN) < 0)
+			goto fail;
+	}
 	if (enc_apply_rc(enc) < 0)
 		goto fail;
 
@@ -586,6 +638,9 @@ static VAStatus enc_configure(struct v4l2r_context *ctx,
 	enc->pixelformat = in->pixelformat;
 	enc->crop_w = vis_w;
 	enc->crop_h = vis_h;
+	enc->cfg_intra_period = enc->intra_period;
+	enc->cfg_fps_num = enc->fps_num;
+	enc->cfg_fps_den = enc->fps_den;
 
 	v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_INFO, V4L2R_DIAG_INFO, "enc-setup", 0,
 		   "encoding %ux%u of %ux%u (pitch %u) to %.4s via %s [%s], rc 0x%x, gop %u",
@@ -674,6 +729,10 @@ VAStatus v4l2r_enc_end_picture(struct v4l2r_context *ctx)
 	/* Luma rows then chroma rows at the surface pitch: the encoder takes
 	 * the line size from the payload and repacks a different one. */
 	rows = view.height + (view.height + 1) / 2;
+	if ((uint64_t)view.pitch * rows > view.plane_size[0]) {
+		status = VA_STATUS_ERROR_INVALID_SURFACE;
+		goto done;
+	}
 	memset(&plane, 0, sizeof(plane));
 	plane.m.fd = view.dmabuf_fd[0];
 	plane.length = view.plane_size[0];
@@ -701,7 +760,9 @@ VAStatus v4l2r_enc_end_picture(struct v4l2r_context *ctx)
 		.m.planes = &plane,
 	};
 	ret = dqbuf_wait(enc->fd, &b, deadline);
-	if (ret < 0 || b.index >= enc->nb_captures || (b.flags & V4L2_BUF_FLAG_ERROR)) {
+	if (ret < 0 || b.index >= enc->nb_captures || (b.flags & V4L2_BUF_FLAG_ERROR) ||
+	    plane.data_offset > plane.bytesused ||
+	    plane.bytesused > enc->cap_len[b.index]) {
 		v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_ERROR,
 			   ret == -ETIMEDOUT ? V4L2R_DIAG_TIMEOUT : V4L2R_DIAG_KERNEL,
 			   "enc-frame", ret, "no coded picture for frame %llu",
@@ -738,13 +799,16 @@ VAStatus v4l2r_enc_end_picture(struct v4l2r_context *ctx)
 	}
 
 	enc->frames++;
-	enc->input->status = VASurfaceReady;
-	enc->input->decode_status = VA_STATUS_SUCCESS;
+	if (!enc->input->ctx) {
+		enc->input->status = VASurfaceReady;
+		enc->input->decode_status = VA_STATUS_SUCCESS;
+	}
 	status = VA_STATUS_SUCCESS;
 
 done:
 	if (status != VA_STATUS_SUCCESS)
 		enc_teardown(enc);	/* restart with a fresh instance */
+	enc->input = NULL;
 	pthread_mutex_unlock(&ctx->mutex);
 	return status;
 }

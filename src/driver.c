@@ -748,13 +748,36 @@ VAStatus v4l2r_QueryConfigProfiles(VADriverContextP va_ctx, VAProfile *profiles,
 	}
 #endif
 
+	pthread_mutex_unlock(&drv->mutex);
+
+	/* Append encoder-only profiles without duplicates. */
+	static const VAProfile enc_profiles[] = {
+		VAProfileH264ConstrainedBaseline,
+		VAProfileH264Main,
+		VAProfileH264High,
+		VAProfileHEVCMain,
+	};
+	for (unsigned int i = 0; i < sizeof(enc_profiles) / sizeof(enc_profiles[0]); i++) {
+		bool listed = false;
+
+		for (int j = 0; j < count; j++) {
+			if (profiles[j] == enc_profiles[i]) {
+				listed = true;
+				break;
+			}
+		}
+		if (listed)
+			continue;
+		if (v4l2r_encoder_supports(drv, enc_profiles[i]) &&
+		    count < V4L2R_MAX_PROFILES)
+			profiles[count++] = enc_profiles[i];
+	}
+
 	/* Video processing. Listed unconditionally so plain decode clients
 	 * enumerating profiles never trigger the converter device scan; the
 	 * entrypoint query performs the actual probe. */
 	if (count < V4L2R_MAX_PROFILES)
 		profiles[count++] = VAProfileNone;
-
-	pthread_mutex_unlock(&drv->mutex);
 
 	*num_profiles = count;
 	return VA_STATUS_SUCCESS;
